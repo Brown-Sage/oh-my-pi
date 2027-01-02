@@ -281,8 +281,11 @@ export function formatReviewCommentLocation(comment: GhPrReviewComment): string 
 		return undefined;
 	}
 
-	const line = comment.line ?? comment.originalLine;
-	return line === undefined ? comment.path : `${comment.path}:${line}`;
+	if (comment.line !== undefined) return `${comment.path}:${comment.line}`;
+	if (comment.originalLine !== undefined) {
+		return `${comment.path}:${comment.originalLine} (original line, current location unavailable)`;
+	}
+	return comment.path;
 }
 
 export function formatReviewCommentsSection(comments: GhPrReviewComment[] | undefined): string[] {

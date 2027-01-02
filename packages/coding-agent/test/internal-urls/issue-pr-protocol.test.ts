@@ -5,6 +5,7 @@ import * as path from "node:path";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { InternalUrlRouter } from "@oh-my-pi/pi-coding-agent/internal-urls";
 import { parsePrUnifiedDiff, retainPrDiffGeneration } from "@oh-my-pi/pi-coding-agent/tools/gh-pr-diff";
+import type { GhPrReviewCommentApi } from "@oh-my-pi/pi-coding-agent/tools/gh-types";
 import {
 	getCached,
 	getCachedGeneration,
@@ -97,9 +98,13 @@ function prPayload(number: number, body: string) {
 	};
 }
 
-function mockPr(number: number, payload = (_args: string[]) => prPayload(number, "pr body")) {
+function mockPr(
+	number: number,
+	payload = (_args: string[]) => prPayload(number, "pr body"),
+	reviewComments: GhPrReviewCommentApi[] = [],
+) {
 	return vi.spyOn(github, "json").mockImplementation(async (_cwd, args) => {
-		if (args.includes(`/repos/owner/example/pulls/${number}/comments`)) return [] as never;
+		if (args.includes(`/repos/owner/example/pulls/${number}/comments`)) return reviewComments as never;
 		return payload(args) as never;
 	});
 }
@@ -286,6 +291,23 @@ describe("pr:// protocol handler", () => {
 		expect(resource.content).toContain("## Reviews (1)");
 		expect(resource.content).toContain("### @approver - 2026-04-01T12:00:00Z [APPROVED]");
 		expect(resource.content).toContain("Approved from the formal review flow.");
+	});
+
+	it("labels original review lines only when GitHub supplies no current line", async () => {
+		mockPr(80, undefined, [
+			{ id: 1, path: "src/a.ts", line: 357, original_line: 352 },
+			{ id: 2, path: "src/a.ts", line: null, original_line: 529 },
+			{ id: 3, path: "src/b.ts", line: null, original_line: null },
+			{ id: 4, path: null, original_line: 15, body: "No longer in this file." },
+		]);
+
+		const resource = await InternalUrlRouter.instance().resolve("pr://owner/example/80");
+		expect(resourceText(resource).match(/^Location: .*$/gm)).toEqual([
+			"Location: src/a.ts:357",
+			"Location: src/a.ts:529 (original line, current location unavailable)",
+			"Location: src/b.ts",
+		]);
+		expect(resource.content).toContain("No longer in this file.");
 	});
 
 	it("rejects invalid pr:// URLs with a friendly message", async () => {
