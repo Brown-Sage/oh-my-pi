@@ -31,7 +31,7 @@ import type {
 	GhRepoViewData,
 	GithubInput,
 } from "./gh-types";
-import { type CacheStatus, getOrFetchView, resolveGithubCacheAuthKey } from "./github-cache";
+import { type CacheStatus, getOrFetchView, replaceCachedRendered, resolveGithubCacheAuthKey } from "./github-cache";
 import { ToolError } from "./tool-errors";
 
 export const GH_REPO_FIELDS = [
@@ -311,6 +311,26 @@ export function formatReviewCommentsSection(comments: GhPrReviewComment[] | unde
 	return lines;
 }
 
+/**
+ * A row fetched before this label existed still has the line numbers in its payload.
+ * Rebuild only that section so the rest of the cached view, and its freshness, stay put.
+ */
+function relabelCachedReviewLocations(rendered: string, payload: GhPrViewData, includeComments: boolean): string {
+	const comments = payload.reviewComments;
+	const needsLabel = comments?.some(
+		comment => comment.path && comment.line === undefined && comment.originalLine !== undefined,
+	);
+	if (!includeComments || !needsLabel || !comments) return rendered;
+	const section = formatReviewCommentsSection(comments).join("\n").trimEnd();
+	const start = rendered.search(/^## Review Comments \(\d+\)/m);
+	if (start < 0) return rendered;
+	const nextHeading = rendered.slice(start).search(/\n## /);
+	const end = nextHeading < 0 ? rendered.length : start + nextHeading;
+	const current = rendered.slice(start, end).trimEnd();
+	if (current === section) return rendered;
+	return `${rendered.slice(0, start)}${section}${rendered.slice(start + current.length)}`;
+}
+
 export function formatRepoView(data: GhRepoViewData, input: { repo?: string; branch?: string }): string {
 	const lines: string[] = [];
 	const name = data.nameWithOwner ?? input.repo ?? "GitHub Repository";
@@ -583,8 +603,22 @@ export async function getOrFetchPr(options: PrViewLookupOptions): Promise<ViewLo
 		authKey,
 		fetchFresh: doFetch,
 	});
+	const cached = lookup.status === "fresh" || lookup.status === "stale";
+	const rendered = cached
+		? relabelCachedReviewLocations(lookup.rendered, lookup.payload, includeComments)
+		: lookup.rendered;
+	if (cached && authKey && rendered !== lookup.rendered) {
+		replaceCachedRendered({
+			authKey,
+			repo: options.repo,
+			kind: "pr",
+			number: options.number,
+			includeComments,
+			rendered,
+		});
+	}
 	return {
-		rendered: lookup.rendered,
+		rendered,
 		sourceUrl: lookup.sourceUrl,
 		payload: lookup.payload,
 		status: lookup.status,

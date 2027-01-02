@@ -5,10 +5,12 @@ import * as path from "node:path";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { InternalUrlRouter } from "@oh-my-pi/pi-coding-agent/internal-urls";
 import { parsePrUnifiedDiff, retainPrDiffGeneration } from "@oh-my-pi/pi-coding-agent/tools/gh-pr-diff";
-import type { GhPrReviewCommentApi } from "@oh-my-pi/pi-coding-agent/tools/gh-types";
+import type { GhPrReviewComment, GhPrReviewCommentApi } from "@oh-my-pi/pi-coding-agent/tools/gh-types";
+import { formatPrView } from "@oh-my-pi/pi-coding-agent/tools/gh-view";
 import {
 	getCached,
 	getCachedGeneration,
+	putCached,
 	resetForTests as resetCacheForTests,
 	resolveGithubCacheAuthKey,
 } from "@oh-my-pi/pi-coding-agent/tools/github-cache";
@@ -103,9 +105,11 @@ function mockPr(
 	payload = (_args: string[]) => prPayload(number, "pr body"),
 	reviewComments: GhPrReviewCommentApi[] = [],
 ) {
-	return vi.spyOn(github, "json").mockImplementation(async (_cwd, args) => {
-		if (args.includes(`/repos/owner/example/pulls/${number}/comments`)) return reviewComments as never;
-		return payload(args) as never;
+	const ghJson = (value: unknown) => ({ exitCode: 0, stdout: JSON.stringify(value), stderr: "" });
+	return vi.spyOn(github, "run").mockImplementation(async (_cwd, args) => {
+		if (args.includes(`/repos/owner/example/pulls/${number}/comments`)) return ghJson(reviewComments);
+		if (args.includes("pr") && args.includes("view")) return ghJson(payload(args));
+		throw new Error(`unexpected gh command: ${args.join(" ")}`);
 	});
 }
 
@@ -308,6 +312,72 @@ describe("pr:// protocol handler", () => {
 			"Location: src/b.ts",
 		]);
 		expect(resource.content).toContain("No longer in this file.");
+	});
+	it("labels original lines already stored in the local cache without fetching GitHub", async () => {
+		const reviewComments: GhPrReviewComment[] = [
+			{ id: 1, path: "src/a.ts", line: 357, originalLine: 352, body: "Moved." },
+			{ id: 2, path: "src/a.ts", originalLine: 529, body: "Token budget." },
+		];
+		const payload = {
+			...prPayload(80, "pr body"),
+			reviewComments,
+			comments: [{ author: { login: "octocat" }, body: "Still open.", createdAt: "2026-04-01T11:00:00Z" }],
+		};
+		const current = formatPrView(payload, { pr: "80", repo: "owner/example" });
+		const legacy = current.replaceAll(" (original line, current location unavailable)", "");
+		const authKey = resolveGithubCacheAuthKey();
+		putCached({
+			authKey,
+			repo: "owner/example",
+			kind: "pr",
+			number: 80,
+			includeComments: true,
+			payload,
+			rendered: legacy,
+			sourceUrl: payload.url,
+			fetchedAt: Date.now(),
+		});
+		const run = vi.spyOn(github, "run").mockRejectedValue(new Error("GitHub must not be fetched"));
+
+		const resource = await InternalUrlRouter.instance().resolve("pr://owner/example/80");
+
+		expect(resourceText(resource).match(/^Location: .*$/gm)).toEqual([
+			"Location: src/a.ts:357",
+			"Location: src/a.ts:529 (original line, current location unavailable)",
+		]);
+		expect(resource.notes?.[0]).toMatch(/^Cached:/);
+		expect(run).not.toHaveBeenCalled();
+		expect(getCached("owner/example", "pr", 80, true, authKey)?.rendered).toBe(current);
+		expect(getCached("owner/example", "pr", 80, true, authKey)?.fetchedAt).toBeGreaterThan(Date.now() - 5_000);
+	});
+	it("labels a stale cached view when the live refresh fails", async () => {
+		const payload = {
+			...prPayload(82, "pr body"),
+			reviewComments: [{ id: 9, path: "src/a.ts", originalLine: 529, body: "Token budget." }],
+		};
+		const current = formatPrView(payload, { pr: "82", repo: "owner/example" });
+		const fetchedAt = Date.now() - 60_000;
+		putCached({
+			authKey: resolveGithubCacheAuthKey(),
+			repo: "owner/example",
+			kind: "pr",
+			number: 82,
+			includeComments: true,
+			payload,
+			rendered: current.replace(" (original line, current location unavailable)", ""),
+			sourceUrl: payload.url,
+			fetchedAt,
+		});
+		vi.spyOn(github, "run").mockRejectedValue(new Error("offline"));
+
+		const resource = await InternalUrlRouter.instance().resolve("pr://owner/example/82");
+
+		expect(resource.notes?.[0]).toMatch(/^WARNING: showing cached content/);
+		expect(resource.content).toContain("Location: src/a.ts:529 (original line, current location unavailable)");
+		expect(getCached("owner/example", "pr", 82, true, resolveGithubCacheAuthKey())).toMatchObject({
+			rendered: current,
+			fetchedAt,
+		});
 	});
 
 	it("rejects invalid pr:// URLs with a friendly message", async () => {

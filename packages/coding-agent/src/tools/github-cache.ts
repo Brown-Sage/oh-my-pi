@@ -540,6 +540,13 @@ export function upsertForgeIndex(repo: string, entries: readonly ForgeIndexSumma
 	});
 }
 
+/** Rewrite a live row's rendered text without moving its freshness timestamp or fetching again. */
+export function replaceCachedRendered(input: RowKeyInput & { rendered: string }): void {
+	withDb("rewrite rendered", undefined, db => {
+		db.query(`UPDATE github_view_cache SET rendered = ? WHERE ${KEY_WHERE}`).run(input.rendered, ...rowKey(input));
+	});
+}
+
 export function putCached<T = unknown>(input: PutCachedInput<T>): void {
 	withDb("write", undefined, db => {
 		const key = rowKey(input);
